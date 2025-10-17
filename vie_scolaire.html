@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Vie Scolaire — Local (Admin / Prof / Élève)</title>
+<style>
+  :root{--bg:#f3f7ff;--card:#fff;--accent:#0b6bf9;--muted:#6b7280}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:Inter,system-ui,Arial;background:var(--bg);color:#0b1220}
+  .container{max-width:1200px;margin:18px auto;padding:12px}
+  header{display:flex;align-items:center;gap:12px}
+  .logo{width:56px;height:56px;border-radius:10px;background:linear-gradient(180deg,#0b6bf9,#3b82f6);display:flex;align-items:center;justify-content:center;color:white;font-weight:700}
+  .muted{color:var(--muted)}
+  .layout{display:flex;gap:12px;margin-top:12px}
+  .sidebar{width:260px;padding:12px;background:var(--card);border-radius:10px;box-shadow:0 8px 30px rgba(2,6,23,0.06)}
+  .main{flex:1}
+  .card{background:var(--card);padding:12px;border-radius:10px;box-shadow:0 8px 30px rgba(2,6,23,0.06);margin-bottom:12px}
+  button{background:var(--accent);color:white;border:0;padding:8px 10px;border-radius:8px;cursor:pointer}
+  button.ghost{background:transparent;color:var(--accent);border:1px solid rgba(11,107,249,0.12)}
+  input,select,textarea{padding:8px;border-radius:6px;border:1px solid #e6eefc;width:100%;margin-top:6px}
+  .small{font-size:13px}
+  table{width:100%;border-collapse:collapse}
+  th,td{padding:8px;border-bottom:1px solid #eef4fb;text-align:left}
+  .danger{background:#ef4444;color:white;border-radius:6px;padding:6px 8px;border:0}
+  .muted-small{color:var(--muted);font-size:13px}
+  .avatar{width:40px;height:40px;border-radius:8px;object-fit:cover}
+  .timetable{background-image:repeating-linear-gradient(90deg,rgba(0,0,0,0.03) 0 1px, transparent 1px 40px), repeating-linear-gradient(0deg, rgba(0,0,0,0.03) 0 1px, transparent 1px 60px);border-radius:8px;overflow:hidden}
+  .grid-header{display:grid;grid-template-columns:80px repeat(5,1fr);align-items:center}
+  .time-col{background:linear-gradient(180deg,#f8fafc,#eef6ff);padding:6px;border-right:1px solid #e6eefc}
+  .day-header{text-align:center;font-weight:700;padding:8px}
+  .tt-grid{display:grid;grid-template-columns:80px repeat(5,1fr)}
+  .tt-time{padding:6px;border-right:1px solid #e6eefc;background:#fff;min-height:60px}
+  .tt-cell{min-height:60px;border-right:1px solid rgba(11,20,40,0.04);border-bottom:1px dashed rgba(11,20,40,0.04);position:relative;padding:4px}
+  .course{position:absolute;left:6px;right:6px;border-radius:8px;padding:6px;color:white;cursor:grab;box-shadow:0 8px 18px rgba(2,6,23,0.2);display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;white-space:pre-line}
+  .course.dragging{opacity:0.5}
+  .modal-backdrop{position:fixed;inset:0;background:rgba(2,6,23,0.45);display:none;align-items:center;justify-content:center;z-index:60}
+  .modal{background:white;padding:14px;border-radius:10px;max-width:900px;width:96%;max-height:90vh;overflow:auto}
+  @media(max-width:1000px){ .layout{flex-direction:column}.sidebar{width:100%} }
+</style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="logo">VS</div>
+      <div>
+        <div style="font-weight:700;font-size:18px">Vie Scolaire — Local</div>
+        <div class="muted small">Admin = gestion élèves / classes • Prof = notes & appel • Élève = consultation</div>
+      </div>
+      <div style="margin-left:auto" id="authArea"></div>
+    </header>
+
+    <div class="layout">
+      <aside class="sidebar card" id="sidebar"></aside>
+      <main class="main" id="main"></main>
+    </div>
+  </div>
+
+  <div id="modal" class="modal-backdrop"><div class="modal"></div></div>
+
+<script>
+(async function(){
+  'use strict';
+
+  const STORAGE = 'vs_local_school_v2';
+  let state = {
+    users: [],    // {id, username, passwordHash, role, studentId?}
+    classes: [],  // {id, name}
+    students: [], // {id, name, classId, photo}
+    subjects: [], // {id, name, color}
+    events: []    // {id, day, hour, duration, subjectId, classId, teacher, room, evaluations:[], attendance:[], incidents:[]}
+  };
+  let currentUser = null;
+
+  const days = ['Lundi','Mardi','Mercredi','Jeudi','Vendredi'];
+  const hours = [8,9,10,11,12,13,14,15,16,17];
+
+  // small helpers
+  const uid = (p='id') => p + '_' + Math.random().toString(36).slice(2,9);
+  const today = ()=> new Date().toISOString().slice(0,10);
+  function dom(t){ return document.createElement(t); }
+  function escapeHtml(s){ if(s==null) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+  async function hashPassword(pw){
+    const enc = new TextEncoder(); const data = enc.encode(pw);
+    const h = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(h)).map(b=>b.toString(16).padStart(2,'0')).join('');
+  }
+
+  function save(){ try{ localStorage.setItem(STORAGE, JSON.stringify(state)); }catch(e){ console.error('Save error', e); } }
+  function load(){ const raw = localStorage.getItem(STORAGE); if(raw){ try{ state = JSON.parse(raw); }catch(e){ console.error('Parse error', e); } } }
+
+  // seed demo if empty
+  (async function seed(){
+    load();
+    if(state.users.length) return;
+    const adminH = await hashPassword('admin');
+    const profH = await hashPassword('prof');
+    const eleveH = await hashPassword('eleve');
+
+    // classes
+    const c1 = {id: uid('c'), name:'4A'};
+    const c2 = {id: uid('c'), name:'5B'};
+    state.classes.push(c1,c2);
+
+    // students
+    const s1 = {id: uid('stu'), name:'Léa Martin', classId: c1.id, photo: ''};
+    const s2 = {id: uid('stu'), name:'Paul Durand', classId: c1.id, photo: ''};
+    const s3 = {id: uid('stu'), name:'Hugo Leroy', classId: c2.id, photo: ''};
+    state.students.push(s1,s2,s3);
+
+    // subjects
+    const sub1 = {id: uid('sub'), name:'Mathématiques', color:'#0b6bf9'};
+    const sub2 = {id: uid('sub'), name:'Français', color:'#ef4444'};
+    state.subjects.push(sub1,sub2);
+
+    // users
+    state.users.push({id: uid('u'), username:'admin', passwordHash: adminH, role:'admin'});
+    state.users.push({id: uid('u'), username:'prof', passwordHash: profH, role:'teacher'});
+    state.users.push({id: uid('u'), username:'eleve', passwordHash: eleveH, role:'student', studentId: s1.id});
+
+    // events sample
+    state.events.push({
+      id: uid('e'), day:0, hour:8, duration:1, subjectId: sub1.id, classId: c1.id, teacher: 'HERMAL Thomas', room: 'Salle 101',
+      evaluations: [], attendance: [], incidents: []
+    });
+    state.events.push({
+      id: uid('e'), day:0, hour:9, duration:1, subjectId: sub2.id, classId: c1.id, teacher: 'HERMAL Thomas', room: 'Salle 101',
+      evaluations: [], attendance: [], incidents: []
+    });
+
+    save();
+  })();
+
+  // ui roots
+  const authArea = document.getElementById('authArea');
+  const sidebar = document.getElementById('sidebar');
+  const main = document.getElementById('main');
+  const modalRoot = document.getElementById('modal');
+
+  function openModal(content){
+    modalRoot.style.display = 'flex';
+    const box = modalRoot.querySelector('.modal'); box.innerHTML=''; box.appendChild(content);
+  }
+  function closeModal(){ modalRoot.style.display='none'; modalRoot.querySelector('.modal').innerHTML=''; }
+  modalRoot.addEventListener('click', (e)=>{ if(e.target===modalRoot) closeModal(); });
+
+  // render auth area
+  function renderAuth(){
+    authArea.innerHTML='';
+    if(!currentUser){
+      const btn = dom('button'); btn.textContent='Se connecter'; btn.addEventListener('click', showLogin);
+      authArea.appendChild(btn);
+    } else {
+      const info = dom('div'); info.style.display='inline-block'; info.style.marginRight='8px'; info.textContent = currentUser.username + ' (' + currentUser.role + ')';
+      const out = dom('button'); out.textContent='Se déconnecter'; out.style.background='#ef4444'; out.addEventListener('click', ()=>{ currentUser=null; renderApp(); });
+      authArea.appendChild(info); authArea.appendChild(out);
+    }
+  }
+
+  function showLogin(){
+    const c = dom('div');
+    const h = dom('h3'); h.textContent='Connexion'; c.appendChild(h);
+    const inUser = dom('input'); inUser.placeholder='Identifiant'; c.appendChild(inUser);
+    const inPass = dom('input'); inPass.type='password'; inPass.placeholder='Mot de passe'; c.appendChild(inPass);
+    const btn = dom('button'); btn.textContent='Connexion';
+    btn.addEventListener('click', async ()=>{
+      const u = inUser.value.trim();
+      const p = inPass.value;
+      const user = state.users.find(x=> x.username === u);
+      if(!user) return alert('Utilisateur introuvable');
+      const hsh = await hashPassword(p);
+      if(hsh !== user.passwordHash) return alert('Mot de passe incorrect');
+      currentUser = user;
+      closeModal();
+      renderApp();
+    });
+    c.appendChild(btn);
+    const demo = dom('div'); demo.className='muted-small'; demo.textContent = 'Comptes démo : admin/admin , prof/prof , eleve/eleve';
+    c.appendChild(demo);
+    openModal(c);
+  }
+
+  // sidebar rendering
+  function renderSidebar(){
+    sidebar.innerHTML='';
+    const title = dom('div'); title.style.fontWeight='700'; title.style.marginBottom='8px'; title.textContent = 'Menu'; sidebar.appendChild(title);
+
+    const nav = dom('div'); nav.style.display='flex'; nav.style.flexDirection='column'; nav.style.gap='8px';
+    const btnDash = dom('button'); btnDash.textContent='Tableau de bord'; btnDash.className='ghost'; btnDash.addEventListener('click', ()=> showDashboard());
+    const btnEDT = dom('button'); btnEDT.textContent='Emploi du temps'; btnEDT.className='ghost'; btnEDT.addEventListener('click', ()=> showTimetable());
+    const btnNotes = dom('button'); btnNotes.textContent='Notes / Évaluations'; btnNotes.className='ghost'; btnNotes.addEventListener('click', ()=> showNotesIndex());
+    const btnStudents = dom('button'); btnStudents.textContent='Élèves'; btnStudents.className='ghost'; btnStudents.addEventListener('click', ()=> showStudents());
+    nav.appendChild(btnDash); nav.appendChild(btnEDT); nav.appendChild(btnNotes); nav.appendChild(btnStudents);
+
+    if(currentUser && currentUser.role === 'admin'){
+      const btnClasses = dom('button'); btnClasses.textContent='Gestion classes'; btnClasses.className='ghost'; btnClasses.addEventListener('click', ()=> manageClasses());
+      const btnUsers = dom('button'); btnUsers.textContent='Gestion utilisateurs'; btnUsers.className='ghost'; btnUsers.addEventListener('click', ()=> manageUsers());
+      nav.appendChild(btnClasses); nav.appendChild(btnUsers);
+    }
+
+    sidebar.appendChild(nav);
+
+    // export/import
+    const exportTitle = dom('div'); exportTitle.style.fontWeight='700'; exportTitle.style.marginTop='12px'; exportTitle.textContent='Sauvegarde / Restauration';
+    sidebar.appendChild(exportTitle);
+    const btnExport = dom('button'); btnExport.textContent='Exporter les données'; btnExport.addEventListener('click', exportData);
+    const btnImport = dom('button'); btnImport.textContent='Importer (remplace)'; btnImport.style.marginTop='6px'; btnImport.addEventListener('click', importData);
+    sidebar.appendChild(btnExport); sidebar.appendChild(btnImport);
+  }
+
+  // main render
+  function renderApp(){
+    renderAuth();
+    renderSidebar();
+    showDashboard();
+  }
+
+  // Dashboard
+  function showDashboard(){
+    main.innerHTML=''; const card = dom('div'); card.className='card';
+    const h = dom('h2'); h.textContent='Tableau de bord'; card.appendChild(h);
+    const stats = dom('div'); stats.style.display='grid'; stats.style.gridTemplateColumns='repeat(3,1fr)'; stats.style.gap='12px';
+    const s1 = dom('div'); s1.className='card'; const n1 = dom('strong'); n1.textContent = state.students.length; s1.appendChild(n1); s1.appendChild(dom('div')).appendChild(document.createTextNode(' Élèves'));
+    const s2 = dom('div'); s2.className='card'; const n2 = dom('strong'); n2.textContent = state.classes.length; s2.appendChild(n2); s2.appendChild(dom('div')).appendChild(document.createTextNode(' Classes'));
+    const s3 = dom('div'); s3.className='card'; const n3 = dom('strong'); n3.textContent = state.events.length; s3.appendChild(n3); s3.appendChild(dom('div')).appendChild(document.createTextNode(' Séances'));
+    stats.appendChild(s1); stats.appendChild(s2); stats.appendChild(s3);
+    card.appendChild(stats);
+    main.appendChild(card);
+  }
+
+  // Timetable (EDT)
+  function showTimetable(){
+    main.innerHTML=''; const wrap = dom('div'); wrap.className='card';
+    const h = dom('h2'); h.textContent='Emploi du temps'; wrap.appendChild(h);
+
+    const header = dom('div'); header.className='grid-header';
+    const left = dom('div'); left.className='time-col'; header.appendChild(left);
+    days.forEach(d=>{ const dh = dom('div'); dh.className='day-header'; dh.textContent = d; header.appendChild(dh); });
+    wrap.appendChild(header);
+
+    const gridWrap = dom('div'); gridWrap.className='timetable';
+    const grid = dom('div'); grid.className='tt-grid';
+    hours.forEach(hh=>{
+      const tcol = dom('div'); tcol.className='tt-time'; tcol.textContent = hh + 'h'; grid.appendChild(tcol);
+      for(let di=0; di<days.length; di++){
+        const cell = dom('div'); cell.className='tt-cell'; cell.dataset.day=di; cell.dataset.hour=hh;
+        cell.addEventListener('dblclick', ()=> openEditEvent(null, di, hh));
+        cell.addEventListener('contextmenu', (e)=>{ e.preventDefault(); openEventOptionsAt(di, hh); });
+        cell.addEventListener('dragover', onDragOver); cell.addEventListener('drop', onDrop);
+        grid.appendChild(cell);
+      }
+    });
+    gridWrap.appendChild(grid);
+    wrap.appendChild(gridWrap);
+
+    // action buttons for teachers/admin
+    const ctrl = dom('div'); ctrl.className='card'; ctrl.style.marginTop='12px';
+    const info = dom('div'); info.textContent='Double-clique sur une case pour créer un cours. Double-clique sur un cours pour éditer.'; ctrl.appendChild(info);
+    if(currentUser && (currentUser.role === 'teacher' || currentUser.role === 'admin')){
+      const add = dom('button'); add.textContent='Ajouter cours'; add.addEventListener('click', ()=> openEditEvent());
+      ctrl.appendChild(add);
+    }
+    wrap.appendChild(ctrl);
+
+    main.appendChild(wrap);
+    renderEvents();
+  }
+
+  // events rendering & drag/drop
+  function renderEvents(){
+    document.querySelectorAll('.tt-cell').forEach(c=> c.innerHTML='');
+    const teacherFilter = document.getElementById('filterTeacher')?.value || '';
+    state.events.forEach(ev=>{
+      if(teacherFilter && ev.teacher !== teacherFilter) return;
+      const cell = document.querySelector(`.tt-cell[data-day='${ev.day}'][data-hour='${ev.hour}']`);
+      if(!cell) return;
+      const el = dom('div'); el.className='course'; el.draggable=true; el.dataset.id = ev.id;
+      const subj = state.subjects.find(s=> s.id === ev.subjectId) || {name:'Cours', color:'#444'};
+      el.style.background = subj.color || '#444';
+      const cls = state.classes.find(c=> c.id === ev.classId);
+      el.innerHTML = `<div>${escapeHtml(subj.name)}</div><div>${escapeHtml(cls?.name||'')}</div><div>${escapeHtml(ev.teacher||'')}</div><div>${escapeHtml(ev.room||'')}</div>`;
+      el.addEventListener('dblclick', ()=> openEditEvent(ev.id));
+      el.addEventListener('contextmenu', (e)=>{ e.preventDefault(); openEventOptions(ev.id); });
+      el.addEventListener('dragstart', onDragStart); el.addEventListener('dragend', onDragEnd);
+      // height by duration
+      el.style.top='6px'; el.style.height = ((ev.duration||1)*62 - 8) + 'px';
+      cell.appendChild(el);
+    });
+  }
+
+  let dragData = null;
+  function onDragStart(e){ const id = e.target.dataset.id; dragData = {id}; try{ e.dataTransfer.setData('text/plain', id); }catch(err){} e.target.classList.add('dragging'); }
+  function onDragEnd(e){ if(e.target) e.target.classList.remove('dragging'); dragData=null; }
+  function onDragOver(e){ e.preventDefault(); }
+  function onDrop(e){ e.preventDefault(); const cell = e.currentTarget; const day = Number(cell.dataset.day); const hour = Number(cell.dataset.hour);
+    const id = e.dataTransfer.getData('text/plain') || (dragData && dragData.id); if(!id) return;
+    const ev = state.events.find(x=> x.id === id); if(!ev) return;
+    ev.day = day; ev.hour = hour; save(); renderEvents();
+  }
+
+  // create / edit event
+  function openEditEvent(eventId=null, day=0, hour=8){
+    const isNew = !eventId;
+    const ev = isNew ? { id: uid('e'), day, hour, duration:1, subjectId: state.subjects[0]?.id || null, classId: state.classes[0]?.id || null, teacher: currentUser?.username || '', room: '', evaluations: [], attendance: [], incidents: [] } :
+      JSON.parse(JSON.stringify(state.events.find(x=> x.id === eventId)));
+    const c = dom('div'); const h = dom('h3'); h.textContent = isNew ? 'Créer cours' : 'Modifier cours'; c.appendChild(h);
+
+    // day/hour
+    const dsel = dom('select'); days.forEach((d,i)=>{ const o=dom('option'); o.value=i; o.textContent=d; if(i===ev.day) o.selected=true; dsel.appendChild(o); }); c.appendChild(dsel);
+    const hsel = dom('select'); hours.forEach(hh=>{ const o=dom('option'); o.value=hh; o.textContent=hh+'h'; if(hh===ev.hour) o.selected=true; hsel.appendChild(o); }); c.appendChild(hsel);
+    const dur = dom('input'); dur.type='number'; dur.min='1'; dur.value = ev.duration || 1; c.appendChild(dur);
+
+    // subject
+    const subjSel = dom('select'); state.subjects.forEach(s=>{ const o=dom('option'); o.value=s.id; o.textContent=s.name; if(s.id===ev.subjectId) o.selected=true; subjSel.appendChild(o); }); c.appendChild(subjSel);
+    // class
+    const classSel = dom('select'); state.classes.forEach(cl=>{ const o=dom('option'); o.value=cl.id; o.textContent=cl.name; if(cl.id===ev.classId) o.selected=true; classSel.appendChild(o); }); c.appendChild(classSel);
+    const roomInp = dom('input'); roomInp.placeholder='Salle'; roomInp.value = ev.room || ''; c.appendChild(roomInp);
+    const teacherInp = dom('input'); teacherInp.placeholder='Professeur'; teacherInp.value = ev.teacher || ''; c.appendChild(teacherInp);
+
+    const saveBtn = dom('button'); saveBtn.textContent = isNew ? 'Créer' : 'Enregistrer';
+    saveBtn.addEventListener('click', ()=>{
+      const updated = {
+        id: ev.id,
+        day: Number(dsel.value),
+        hour: Number(hsel.value),
+        duration: Number(dur.value) || 1,
+        subjectId: subjSel.value,
+        classId: classSel.value,
+        room: roomInp.value.trim(),
+        teacher: teacherInp.value.trim(),
+        evaluations: ev.evaluations || [],
+        attendance: ev.attendance || [],
+        incidents: ev.incidents || []
+      };
+      if(isNew) state.events.push(updated); else state.events = state.events.map(x=> x.id===updated.id ? updated : x);
+      save(); closeModal(); showTimetable();
+    });
+    c.appendChild(saveBtn);
+
+    if(!isNew){
+      const del = dom('button'); del.textContent='Supprimer'; del.style.marginLeft='8px'; del.className='danger';
+      del.addEventListener('click', ()=>{ if(!confirm('Supprimer ce cours ?')) return; state.events = state.events.filter(x=> x.id !== ev.id); save(); closeModal(); showTimetable(); });
+      c.appendChild(del);
+
+      const notesBtn = dom('button'); notesBtn.textContent='Gérer évaluations'; notesBtn.style.marginLeft='8px'; notesBtn.addEventListener('click', ()=>{ closeModal(); openEvaluationsModal(ev.id); });
+      c.appendChild(notesBtn);
+
+      const attBtn = dom('button'); attBtn.textContent='Saisie appel'; attBtn.style.marginLeft='8px'; attBtn.addEventListener('click', ()=>{ closeModal(); openAttendanceModal(ev.id); });
+      c.appendChild(attBtn);
+    }
+
+    const cancel = dom('button'); cancel.textContent='Annuler'; cancel.style.marginLeft='8px'; cancel.addEventListener('click', closeModal); c.appendChild(cancel);
+    openModal(c);
+  }
+
+  function openEventOptions(eventId){
+    const c = dom('div'); const h = dom('h3'); h.textContent='Options cours'; c.appendChild(h);
+    const btnInc = dom('button'); btnInc.textContent='Ajouter incident'; btnInc.addEventListener('click', ()=>{ closeModal(); openIncidentModal(eventId); });
+    const btnNotes = dom('button'); btnNotes.textContent='Gérer évaluations'; btnNotes.style.marginLeft='8px'; btnNotes.addEventListener('click', ()=>{ closeModal(); openEvaluationsModal(eventId); });
+    const btnAtt = dom('button'); btnAtt.textContent='Saisie appel'; btnAtt.style.marginLeft='8px'; btnAtt.addEventListener('click', ()=>{ closeModal(); openAttendanceModal(eventId); });
+    c.appendChild(btnNotes); c.appendChild(btnAtt); c.appendChild(btnInc);
+    openModal(c);
+  }
+
+  function openEventOptionsAt(day,hour){
+    const matches = state.events.filter(e=> e.day===day && e.hour===hour);
+    if(matches.length === 0){ const c=dom('div'); c.appendChild(dom('div')).textContent='Aucun cours'; const b=dom('button'); b.textContent='Fermer'; b.addEventListener('click', closeModal); c.appendChild(b); openModal(c); return; }
+    if(matches.length === 1) return openEventOptions(matches[0].id);
+    const c = dom('div'); c.appendChild(dom('h3')).textContent='Sélectionner cours'; const sel = dom('select'); matches.forEach(m=>{ const o=dom('option'); o.value=m.id; const subj = state.subjects.find(s=> s.id===m.subjectId); o.textContent = (subj?.name||'Cours') + ' — ' + (state.classes.find(cl=> cl.id===m.classId)?.name||''); sel.appendChild(o); }); c.appendChild(sel);
+    const ok = dom('button'); ok.textContent='OK'; ok.addEventListener('click', ()=>{ const id = sel.value; closeModal(); openEventOptions(id); }); c.appendChild(ok);
+    openModal(c);
+  }
+
+  // ----------------------------
+  // Evaluations & notes (teacher)
+  // ----------------------------
+  function openEvaluationsModal(eventId){
+    const ev = state.events.find(x=> x.id === eventId); if(!ev) return alert('Cours introuvable');
+    const c = dom('div'); c.appendChild(dom('h3')).textContent = `Évaluations — ${days[ev.day]} ${ev.hour}h — ${state.classes.find(cl=> cl.id===ev.classId)?.name || ''}`;
+    // create evaluation
+    const creation = dom('div'); creation.style.marginTop='8px'; creation.appendChild(dom('div')).textContent='Créer une évaluation';
+    const titleInp = dom('input'); titleInp.placeholder='Intitulé (ex: Contrôle 1)'; creation.appendChild(titleInp);
+    const baremeInp = dom('input'); baremeInp.type='number'; baremeInp.placeholder='Barème (ex: 20)'; baremeInp.value='20'; creation.appendChild(baremeInp);
+    const coefInp = dom('input'); coefInp.type='number'; coefInp.placeholder='Coefficient (ex:1)'; coefInp.value='1'; creation.appendChild(coefInp);
+    const createBtn = dom('button'); createBtn.textContent='Créer évaluation'; createBtn.addEventListener('click', ()=>{
+      const title = titleInp.value.trim(); const bareme = Number(baremeInp.value) || 20; const coef = Number(coefInp.value) || 1;
+      if(!title) return alert('Titre requis');
+      if(!ev.evaluations) ev.evaluations = [];
+      const e = { id: uid('eval'), title, bareme, coefficient: coef, date: today(), grades: [] };
+      // init grades for class students
+      const studs = state.students.filter(s=> s.classId === ev.classId);
+      studs.forEach(s=> e.grades.push({ studentId: s.id, score: null, comment: '' }));
+      ev.evaluations.push(e); save(); closeModal(); openEvaluationsModal(eventId);
+    });
+    creation.appendChild(createBtn);
+    c.appendChild(creation);
+
+    // list evaluations
+    (ev.evaluations || []).forEach(e=>{
+      const box = dom('div'); box.style.borderTop='1px solid #eef4fb'; box.style.marginTop='8px'; box.style.paddingTop='8px';
+      box.appendChild(dom('div')).textContent = `${e.title} — Barème: ${e.bareme} — Coef: ${e.coefficient}`;
+      const table = dom('table'); table.innerHTML = '<thead><tr><th>Élève</th><th>Note</th><th>Note sur 20</th><th>Commentaire</th><th></th></tr></thead>';
+      const tb = dom('tbody');
+      e.grades.forEach(g=>{
+        const tr = dom('tr');
+        const stu = state.students.find(s=> s.id === g.studentId) || {name:'(inconnu)'};
+        const tdName = dom('td'); tdName.textContent = stu.name; tr.appendChild(tdName);
+        const tdScore = dom('td'); const scoreInp = dom('input'); scoreInp.type='number'; scoreInp.value = g.score !== null && g.score !== undefined ? g.score : ''; tdScore.appendChild(scoreInp); tr.appendChild(tdScore);
+        const tdOn20 = dom('td'); tdOn20.textContent = (g.score !== null && g.score !== undefined) ? ((Number(g.score)/Number(e.bareme))*20).toFixed(2) : '—'; tr.appendChild(tdOn20);
+        const tdCom = dom('td'); const comInp = dom('input'); comInp.value = g.comment || ''; tdCom.appendChild(comInp); tr.appendChild(tdCom);
+        const tdAct = dom('td'); const saveG = dom('button'); saveG.textContent='Enregistrer'; saveG.addEventListener('click', ()=>{
+          g.score = scoreInp.value === '' ? null : Number(scoreInp.value);
+          g.comment = comInp.value;
+          save();
+          tdOn20.textContent = (g.score !== null && g.score !== undefined) ? ((Number(g.score)/Number(e.bareme))*20).toFixed(2) : '—';
+        }); tdAct.appendChild(saveG);
+        tr.appendChild(tdAct);
+        tb.appendChild(tr);
+      });
+      table.appendChild(tb);
+      box.appendChild(table);
+      // evaluation average on 20
+      const avg = computeEvalAverageOn20(e);
+      const avgDiv = dom('div'); avgDiv.style.marginTop='6px'; avgDiv.textContent = 'Moyenne éval (sur 20) : ' + (avg !== null ? avg.toFixed(2) : '—');
+      box.appendChild(avgDiv);
+      c.appendChild(box);
+    });
+
+    const close = dom('button'); close.textContent='Fermer'; close.addEventListener('click', closeModal); c.appendChild(close);
+    openModal(c);
+  }
+
+  function computeEvalAverageOn20(e){
+    const arr = (e.grades || []).filter(g=> g.score !== null && g.score !== undefined).map(g=> ({on20:(Number(g.score)/Number(e.bareme))*20, coef: Number(e.coefficient)||1}));
+    if(!arr.length) return null;
+    const sum = arr.reduce((acc,x)=> acc + x.on20 * x.coef, 0);
+    const coefs = arr.reduce((acc,x)=> acc + x.coef, 0);
+    return sum / coefs;
+  }
+
+  // compute student average for a subject across all events/evals (converted to 20)
+  function computeStudentSubjectAverage(studentId, subjectId){
+    const rec = [];
+    state.events.forEach(ev=>{
+      if(ev.subjectId !== subjectId) return;
+      (ev.evaluations || []).forEach(e=>{
+        const g = (e.grades || []).find(x=> x.studentId === studentId);
+        if(g && g.score !== null && g.score !== undefined){
+          const on20 = (Number(g.score)/Number(e.bareme))*20;
+          rec.push({on20, coef: Number(e.coefficient)||1});
+        }
+      });
+    });
+    if(!rec.length) return null;
+    const sum = rec.reduce((a,b)=> a + b.on20 * b.coef, 0);
+    const coefs = rec.reduce((a,b)=> a + b.coef, 0);
+    return sum / coefs;
+  }
+
+  // ----------------------------
+  // Attendance (appel)
+  // ----------------------------
+  function openAttendanceModal(eventId){
+    const ev = state.events.find(x=> x.id === eventId); if(!ev) return alert('Cours introuvable');
+    const students = state.students.filter(s=> s.classId === ev.classId);
+    const c = dom('div'); c.appendChild(dom('h3')).textContent = `Appel — ${state.classes.find(cl=> cl.id===ev.classId)?.name || ''} — ${days[ev.day]} ${ev.hour}h`;
+    const table = dom('table'); table.innerHTML = '<thead><tr><th>Élève</th><th>Statut</th><th>Commentaire</th></tr></thead>'; const tb = dom('tbody');
+    students.forEach(s=>{
+      const tr = dom('tr'); const tdN = dom('td'); tdN.textContent = s.name; tr.appendChild(tdN);
+      const tdS = dom('td'); const sel = dom('select'); ['present','absent','late'].forEach(v=>{ const o=dom('option'); o.value=v; o.textContent = v==='present' ? 'Présent' : (v==='absent' ? 'Absent' : 'Retard'); sel.appendChild(o); });
+      const existing = (ev.attendance || []).find(a=> a.studentId === s.id);
+      if(existing) sel.value = existing.status;
+      tdS.appendChild(sel); tr.appendChild(tdS);
+      const tdC = dom('td'); const comm = dom('input'); comm.value = existing?.comment || ''; tdC.appendChild(comm); tr.appendChild(tdC);
+      tb.appendChild(tr);
+    });
+    table.appendChild(tb); c.appendChild(table);
+    const saveBtn = dom('button'); saveBtn.textContent='Enregistrer l\'appel'; saveBtn.addEventListener('click', ()=>{
+      const rows = Array.from(tb.querySelectorAll('tr'));
+      const newAtt = [];
+      rows.forEach((r,i)=>{
+        const s = students[i];
+        const status = r.querySelector('select').value;
+        const comment = r.querySelector('input').value;
+        newAtt.push({ studentId: s.id, status, comment, date: today(), recorder: currentUser?.username || 'système' });
+      });
+      ev.attendance = newAtt; save(); alert('Appel enregistré'); closeModal();
+    });
+    c.appendChild(saveBtn);
+    const cancel = dom('button'); cancel.textContent='Annuler'; cancel.style.marginLeft='8px'; cancel.addEventListener('click', closeModal); c.appendChild(cancel);
+    openModal(c);
+  }
+
+  // ----------------------------
+  // Incidents
+  // ----------------------------
+  function openIncidentModal(eventId){
+    const ev = state.events.find(x=> x.id === eventId); if(!ev) return alert('Cours introuvable');
+    const c = dom('div'); c.appendChild(dom('h3')).textContent='Ajouter incident';
+    const sel = dom('select'); ['Appel','Travail non fait','Bavardage','Oubli matériel','Infirmerie','Retard'].forEach(t=>{ const o=dom('option'); o.value=t; o.textContent=t; sel.appendChild(o); });
+    c.appendChild(sel);
+    const txt = dom('textarea'); txt.placeholder='Détails (optionnel)'; c.appendChild(txt);
+    const saveBtn = dom('button'); saveBtn.textContent='Ajouter'; saveBtn.addEventListener('click', ()=>{
+      if(!ev.incidents) ev.incidents = [];
+      ev.incidents.push({ id: uid('inc'), type: sel.value, details: txt.value, date: today(), recordedBy: currentUser?.username || 'système' });
+      save(); closeModal(); alert('Incident enregistré');
+    });
+    c.appendChild(saveBtn);
+    const cancel = dom('button'); cancel.textContent='Annuler'; cancel.style.marginLeft='8px'; cancel.addEventListener('click', closeModal); c.appendChild(cancel);
+    openModal(c);
+  }
+
+  // ----------------------------
+  // Students view & manage (admin-only)
+  // ----------------------------
+  function showStudents(){
+    main.innerHTML=''; const card = dom('div'); card.className='card';
+    const h = dom('h2'); h.textContent='Élèves'; card.appendChild(h);
+
+    // admin add form
+    if(currentUser && currentUser.role === 'admin'){
+      const form = dom('div'); form.style.marginBottom='12px';
+      form.appendChild(dom('div')).textContent='Ajouter élève (admin seulement)';
+      const name = dom('input'); name.placeholder='Nom complet'; form.appendChild(name);
+      const classSel = dom('select'); state.classes.forEach(cl=>{ const o=dom('option'); o.value=cl.id; o.textContent=cl.name; classSel.appendChild(o); }); form.appendChild(classSel);
+      const addBtn = dom('button'); addBtn.textContent='Ajouter élève'; addBtn.addEventListener('click', ()=>{ if(!name.value.trim()) return alert('Nom requis'); const s = { id: uid('stu'), name: name.value.trim(), classId: classSel.value, photo: '' }; state.students.push(s); save(); showStudents(); });
+      form.appendChild(addBtn);
+      card.appendChild(form);
+    }
+
+    const table = dom('table'); table.innerHTML = '<thead><tr><th></th><th>Nom</th><th>Classe</th><th></th></tr></thead>';
+    const tb = dom('tbody');
+    state.students.forEach(s=>{
+      const tr = dom('tr');
+      const tdA = dom('td'); const img = dom('img'); img.className='avatar'; img.src = s.photo || placeholderDataURL(); tdA.appendChild(img); tr.appendChild(tdA);
+      const tdN = dom('td'); tdN.textContent = s.name; tr.appendChild(tdN);
+      const tdC = dom('td'); tdC.textContent = state.classes.find(cl=> cl.id===s.classId)?.name || ''; tr.appendChild(tdC);
+      const tdAct = dom('td'); const open = dom('button'); open.textContent='Fiche'; open.addEventListener('click', ()=> openStudentCard(s.id)); tdAct.appendChild(open);
+      if(currentUser && currentUser.role === 'admin'){
+        const del = dom('button'); del.textContent='Suppr'; del.style.marginLeft='8px'; del.className='danger';
+        del.addEventListener('click', ()=>{ if(!confirm('Supprimer cet élève ?')) return; state.students = state.students.filter(x=> x.id !== s.id); // also remove from grades
+          state.events.forEach(ev=>{ (ev.evaluations||[]).forEach(e=> e.grades = (e.grades||[]).filter(g=> g.studentId !== s.id)); ev.attendance = (ev.attendance||[]).filter(a=> a.studentId !== s.id); });
+          save(); showStudents();
+        });
+        tdAct.appendChild(del);
+      }
+      tr.appendChild(tdAct);
+      tb.appendChild(tr);
+    });
+    table.appendChild(tb); card.appendChild(table); main.appendChild(card);
+  }
+
+  function openStudentCard(studentId){
+    const s = state.students.find(x=> x.id===studentId); if(!s) return alert('Élève introuvable');
+    const c = dom('div'); c.appendChild(dom('h3')).textContent = s.name;
+    c.appendChild(dom('div')).textContent = 'Classe: ' + (state.classes.find(cl=> cl.id===s.classId)?.name || '');
+    // notes by subject
+    const notesDiv = dom('div'); notesDiv.style.marginTop='12px'; notesDiv.appendChild(dom('h4')).textContent='Moyennes par matière (sur 20)';
+    state.subjects.forEach(sub=>{
+      const avg = computeStudentSubjectAverage(s.id, sub.id);
+      const line = dom('div'); line.textContent = sub.name + ': ' + (avg !== null ? avg.toFixed(2) + ' /20' : '—');
+      notesDiv.appendChild(line);
+    });
+    c.appendChild(notesDiv);
+    // attendance recent
+    const att = dom('div'); att.style.marginTop='12px'; att.appendChild(dom('h4')).textContent='Présences (récentes)';
+    const recs = [];
+    state.events.forEach(ev=>{ (ev.attendance||[]).forEach(a=>{ if(a.studentId === s.id) recs.push({date:a.date, status:a.status, subjectId: ev.subjectId}); }); });
+    if(!recs.length) att.appendChild(dom('div')).textContent = 'Aucun enregistrement';
+    else recs.slice(-20).forEach(r=>{ const l=dom('div'); l.textContent = `${r.date} — ${state.subjects.find(x=> x.id===r.subjectId)?.name || ''} — ${r.status}`; att.appendChild(l); });
+    c.appendChild(att);
+    openModal(c);
+  }
+
+  // ----------------------------
+  // Classes & users management (admin)
+  // ----------------------------
+  function manageClasses(){
+    if(!currentUser || currentUser.role !== 'admin') return alert('Accès réservé aux admins');
+    main.innerHTML=''; const card = dom('div'); card.className='card';
+    card.appendChild(dom('h2')).textContent = 'Gestion des classes';
+    const form = dom('div'); const name = dom('input'); name.placeholder='Nom classe (ex: 4A)'; form.appendChild(name);
+    const add = dom('button'); add.textContent='Créer classe'; add.addEventListener('click', ()=>{ if(!name.value.trim()) return alert('Nom requis'); state.classes.push({id: uid('c'), name: name.value.trim()}); save(); manageClasses(); }); form.appendChild(add);
+    card.appendChild(form);
+    const table = dom('table'); table.innerHTML = '<thead><tr><th>Nom</th><th></th></tr></thead>'; const tb = dom('tbody');
+    state.classes.forEach(cl=>{ const tr=dom('tr'); tr.appendChild(dom('td')).textContent = cl.name; const td=dom('td'); const del = dom('button'); del.textContent='Supprimer'; del.className='danger'; del.addEventListener('click', ()=>{ if(!confirm('Supprimer la classe et enlever les élèves ?')) return; // remove students in class
+      state.students = state.students.filter(s=> s.classId !== cl.id); state.events = state.events.filter(e=> e.classId !== cl.id); state.classes = state.classes.filter(x=> x.id !== cl.id); save(); manageClasses(); }); td.appendChild(del); tr.appendChild(td); tb.appendChild(tr); });
+    table.appendChild(tb); card.appendChild(table); main.appendChild(card);
+  }
+
+  function manageUsers(){
+    if(!currentUser || currentUser.role !== 'admin') return alert('Accès réservé aux admins');
+    main.innerHTML=''; const card = dom('div'); card.className='card';
+    card.appendChild(dom('h2')).textContent='Gestion utilisateurs';
+    const table = dom('table'); table.innerHTML = '<thead><tr><th>Identifiant</th><th>Rôle</th><th>Assoc. élève</th><th></th></tr></thead>'; const tb = dom('tbody');
+    state.users.forEach(u=>{ const tr=dom('tr'); tr.appendChild(dom('td')).textContent = u.username; tr.appendChild(dom('td')).textContent = u.role; tr.appendChild(dom('td')).textContent = u.studentId ? (state.students.find(s=> s.id===u.studentId)?.name||'') : ''; const td=dom('td'); const del=dom('button'); del.textContent='Suppr'; del.className='danger'; del.addEventListener('click', ()=>{ if(!confirm('Supprimer utilisateur ?')) return; state.users = state.users.filter(x=> x.id !== u.id); save(); manageUsers(); }); td.appendChild(del); tr.appendChild(td); tb.appendChild(tr); });
+    table.appendChild(tb); card.appendChild(table);
+
+    // create user form
+    const f = dom('div'); f.style.marginTop='12px'; f.appendChild(dom('h4')).textContent='Créer utilisateur';
+    const username = dom('input'); username.placeholder='Identifiant'; f.appendChild(username);
+    const pass = dom('input'); pass.type='password'; pass.placeholder='Mot de passe'; f.appendChild(pass);
+    const roleSel = dom('select'); ['admin','teacher','student'].forEach(r=>{ const o=dom('option'); o.value=r; o.textContent=r; roleSel.appendChild(o); }); f.appendChild(roleSel);
+    const studentSel = dom('select'); const opt0 = dom('option'); opt0.value=''; opt0.textContent='Associer élève (optionnel)'; studentSel.appendChild(opt0); state.students.forEach(s=>{ const o=dom('option'); o.value=s.id; o.textContent = s.name + ' — ' + (state.classes.find(cl=> cl.id===s.classId)?.name||''); studentSel.appendChild(o); }); f.appendChild(studentSel);
+    const createBtn = dom('button'); createBtn.textContent='Créer'; createBtn.addEventListener('click', async ()=>{ if(!username.value.trim()||!pass.value) return alert('Identifiant & mot de passe requis'); if(state.users.find(u=> u.username===username.value.trim())) return alert('Identifiant existant'); const h = await hashPassword(pass.value); const user = { id: uid('u'), username: username.value.trim(), passwordHash: h, role: roleSel.value }; if(roleSel.value==='student' && studentSel.value) user.studentId = studentSel.value; state.users.push(user); save(); manageUsers(); }); f.appendChild(createBtn);
+    card.appendChild(f);
+
+    main.appendChild(card);
+  }
+
+  // ----------------------------
+  // Notes index view
+  // ----------------------------
+  function showNotesIndex(){
+    main.innerHTML=''; const card = dom('div'); card.className='card'; const h = dom('h2'); h.textContent='Notes & Évaluations'; card.appendChild(h);
+    if(currentUser && currentUser.role === 'teacher'){
+      const myEvents = state.events.filter(e=> e.teacher === currentUser.username || currentUser.role === 'admin');
+      if(!myEvents.length) card.appendChild(dom('div')).textContent = 'Aucun cours trouvé';
+      myEvents.forEach(ev=>{
+        const b = dom('div'); b.style.borderTop='1px solid #eef4fb'; b.style.paddingTop='8px'; const subj = state.subjects.find(s=> s.id===ev.subjectId);
+        b.appendChild(dom('div')).textContent = `${subj?.name || ''} — ${state.classes.find(cl=> cl.id===ev.classId)?.name || ''} — ${days[ev.day]} ${ev.hour}h`;
+        const btn = dom('button'); btn.textContent='Gérer évaluations'; btn.addEventListener('click', ()=> openEvaluationsModal(ev.id)); b.appendChild(btn);
+        card.appendChild(b);
+      });
+    } else if(currentUser && currentUser.role === 'student'){
+      const sid = currentUser.studentId;
+      state.subjects.forEach(s=>{
+        const line = dom('div'); line.style.marginTop='8px';
+        const avg = computeStudentSubjectAverage(sid, s.id);
+        line.textContent = `${s.name}: ${(avg !== null ? avg.toFixed(2) + ' /20' : '—')}`;
+        card.appendChild(line);
+      });
+    } else {
+      card.appendChild(dom('div')).textContent = 'Connectez-vous en tant que professeur ou élève';
+    }
+    main.appendChild(card);
+  }
+
+  // ----------------------------
+  // Export / Import
+  // ----------------------------
+  function exportData(){
+    const data = JSON.stringify(state);
+    const blob = new Blob([data], {type:'application/json'});
+    const url = URL.createObjectURL(blob); const a = dom('a'); a.href = url; a.download = 'vs_backup_'+today()+'.json'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+  }
+
+  function importData(){
+    const input = dom('input'); input.type='file'; input.accept='.json,application/json';
+    input.onchange = e => {
+      const f = e.target.files[0]; if(!f) return;
+      const r = new FileReader(); r.onload = () => {
+        try{ const parsed = JSON.parse(r.result); if(!parsed || typeof parsed !== 'object') throw new Error('Format invalide'); localStorage.setItem(STORAGE, JSON.stringify(parsed)); load(); renderApp(); alert('Import OK — la page a été rechargée'); }catch(err){ alert('Fichier invalide'); }
+      }; r.readAsText(f);
+    };
+    input.click();
+  }
+
+  // ----------------------------
+  // Utility: placeholder image
+  // ----------------------------
+  function placeholderDataURL(){
+    return 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="100%" height="100%" fill="#eef2ff"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#0b6bf9" font-size="24">VS</text></svg>');
+  }
+
+  // init
+  setTimeout(()=>{ renderApp(); }, 200);
+
+  // expose for debug
+  window._vs_state = state;
+
+})();
+</script>
+</body>
+</html>
